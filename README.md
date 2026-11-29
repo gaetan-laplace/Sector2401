@@ -40,4 +40,5 @@ npm run dev            # serveur (8080) + client (5173)
 
 ## Etat
 
-E0 et E1 faits. E2 (economie V0) : voir `docs/balance-e2.md`.
+E0, E1, E2 (calibrage provisoire : `docs/balance-e2.md`) et E3 (interface : `docs/e3-interface.md`) livres.
+Prochaine etape : E4 (flotte et missions).

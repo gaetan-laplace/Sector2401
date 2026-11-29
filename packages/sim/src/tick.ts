@@ -79,26 +79,32 @@ export function produceFor(planet: Planet, ticks: number, cfg: Balance = BALANCE
   for (const rid of RESOURCES) {
     const gain = ph[rid] * ticks * TICK_HOURS;
     const s = planet.stock[rid];
-    const next = s >= cap ? s : Math.min(cap, s + gain);
-    lost[rid] = gain - (next - s);
-    planet.stock[rid] = next;
+    if (s >= cap) {
+      lost[rid] = gain; // deja plein : rien n'entre, rien n'est retire
+    } else if (s + gain > cap) {
+      planet.stock[rid] = cap;
+      lost[rid] = s + gain - cap;
+    } else {
+      planet.stock[rid] = s + gain; // pas de perte : exactement 0, pas de residu flottant
+    }
   }
   return lost;
 }
 
-/** Production + plafond pour un tick. */
-export function produce(planet: Planet, cfg: Balance = BALANCE): void {
-  produceFor(planet, 1, cfg);
+/** Production + plafond pour un tick. Renvoie la production perdue au plafond. */
+export function produce(planet: Planet, cfg: Balance = BALANCE): Stock {
+  return produceFor(planet, 1, cfg);
 }
 
-/** Termine le chantier en tete de file si son echeance est atteinte. */
-export function processQueues(planet: Planet, tick: number): void {
+export interface CompletedBuild { building: BuildingKey; toLevel: number }
+
+/** Termine le chantier en tete de file si son echeance est atteinte ; le renvoie. */
+export function processQueues(planet: Planet, tick: number): CompletedBuild | null {
   const q = planet.queue[0];
-  if (!q) return;
-  if (tick >= q.doneAtTick) {
-    (planet.buildings as Record<BuildingKey, number>)[q.building] = q.toLevel;
-    planet.queue.shift();
-  }
+  if (!q || tick < q.doneAtTick) return null;
+  (planet.buildings as Record<BuildingKey, number>)[q.building] = q.toLevel;
+  planet.queue.shift();
+  return { building: q.building, toLevel: q.toLevel };
 }
 
 /** Rattrape les ticks fromTick+1 .. toTick en un calcul par segments (production constante entre deux
@@ -127,38 +133,58 @@ export function buildTicks(planet: Planet, building: BuildingKey, fromLevel: num
 }
 
 export type BuildCheck =
-  | { ok: true; toLevel: number; cost: { metal: number; cristal: number }; ticks: number }
-  | { ok: false; reason: "queue_busy" | "insufficient_resources" };
+  | { ok: true; toLevel: number; cost: { metal: number; cristal: number }; ticks: number; startTick: number }
+  | { ok: false; reason: "queue_full" | "insufficient_resources" };
 
-/** Validation serveur d'un ordre de construction, sans effet de bord (jamais cote client, N4). */
-export function checkBuild(planet: Planet, building: BuildingKey): BuildCheck {
-  if (planet.queue.length > 0) return { ok: false, reason: "queue_busy" };
-  const fromLevel = (planet.buildings as Record<BuildingKey, number>)[building];
+/** Niveau d'un batiment une fois tous les chantiers deja en file termines. */
+export function projectedLevel(planet: Planet, building: BuildingKey): number {
+  let level = (planet.buildings as Record<BuildingKey, number>)[building];
+  for (const q of planet.queue) if (q.building === building) level = Math.max(level, q.toLevel);
+  return level;
+}
+
+/** Validation serveur d'un ordre de construction, sans effet de bord (jamais cote client, N4).
+ *  Un ordre s'enchaine apres le dernier chantier en file ; son cout est debite a l'ordre. */
+export function checkBuild(planet: Planet, building: BuildingKey, tick = 0, cfg: Balance = BALANCE): BuildCheck {
+  if (planet.queue.length >= cfg.queueLimit) return { ok: false, reason: "queue_full" };
+  const fromLevel = projectedLevel(planet, building);
   const def = BUILDINGS.find((b) => b.key === building)!;
-  const cost = buildingCost(def, fromLevel);
+  const cost = buildingCost(def, fromLevel, cfg);
   if (planet.stock.metal < cost.metal || planet.stock.cristal < cost.cristal) {
     return { ok: false, reason: "insufficient_resources" };
   }
-  return { ok: true, toLevel: fromLevel + 1, cost, ticks: buildTicks(planet, building, fromLevel) };
+  const last = planet.queue[planet.queue.length - 1];
+  const startTick = last ? Math.max(last.doneAtTick, tick) : tick;
+  return { ok: true, toLevel: fromLevel + 1, cost, ticks: buildTicks(planet, building, fromLevel), startTick };
 }
 
 /** Ordre de construction : valide, debite le cout, met le chantier en file. */
-export function orderBuild(planet: Planet, building: BuildingKey, tick: number): BuildCheck {
-  const check = checkBuild(planet, building);
+export function orderBuild(planet: Planet, building: BuildingKey, tick: number, cfg: Balance = BALANCE): BuildCheck {
+  const check = checkBuild(planet, building, tick, cfg);
   if (!check.ok) return check;
   planet.stock.metal -= check.cost.metal;
   planet.stock.cristal -= check.cost.cristal;
-  planet.queue.push({ building, toLevel: check.toLevel, doneAtTick: tick + check.ticks });
+  planet.queue.push({ building, toLevel: check.toLevel, doneAtTick: check.startTick + check.ticks });
   return check;
 }
 
 export interface TickInput { tick: number; planets: Planet[] }
 
-/** Un tick de simulation : pur, deterministe. */
-export function runTick(input: TickInput): void {
+export interface TickReport {
+  completed: { planetId: string; building: BuildingKey; toLevel: number }[];
+  /** production perdue au plafond ce tick, par planete (uniquement si > 0) */
+  lost: Record<string, Stock>;
+}
+
+/** Un tick de simulation : pur, deterministe. Renvoie ce qui s'est passe (pour le resume de retour). */
+export function runTick(input: TickInput): TickReport {
+  const report: TickReport = { completed: [], lost: {} };
   for (const p of input.planets) {
     if (p.ownerId === null) continue;
-    produce(p);
-    processQueues(p, input.tick);
+    const lost = produce(p);
+    if (RESOURCES.some((r) => lost[r] > 0)) report.lost[p.id] = lost;
+    const done = processQueues(p, input.tick);
+    if (done) report.completed.push({ planetId: p.id, ...done });
   }
+  return report;
 }

@@ -1,30 +1,33 @@
 /** E2 - Calibrage : joue une saison de 14 jours avec un joueur "30 min/jour" (4 connexions)
- *  sur une planete slot 4, en utilisant les vraies fonctions de la sim.
- *  Usage : npm run balance --workspace packages/sim   (optionnel : GROWTHS=1.1,1.2) */
+ *  sur une planete slot 4, avec les vraies fonctions de la sim.
+ *  Usage : npm run balance
+ *    GROWTHS=1.1,1.2        compare des coefficients de production
+ *    COST_SCALES=1,10,25    compare des echelles de couts de batiments */
 
 import { BALANCE, Balance } from "../src/balance";
-import { BuildingKey, SHIPS } from "../src/catalog";
+import { BUILDINGS, BuildingKey, SHIPS, buildingCost } from "../src/catalog";
 import { fuelCost, travelHours } from "../src/fleet";
-import { catchUp, checkBuild, energyRatio, orderBuild, productionPerHour, storageCap } from "../src/tick";
+import { catchUp, checkBuild, energyRatio, orderBuild, productionPerHour, projectedLevel, storageCap } from "../src/tick";
+import { createStarterPlanet } from "../src/planet";
 import { Planet } from "../src/types";
 
 const DAY = 86_400;
 const SEASON_DAYS = 14;
 const CONNECT_HOURS = [7, 12, 18, 22]; // 4 connexions courtes ~ 30 min/jour
 
-function starter(): Planet {
-  return {
-    id: "p", systemKey: "1-1", slot: 4, ownerId: "bot", moon: null,
-    buildings: { mineMetal: 1, mineCristal: 1, synthCarburant: 1, entrepot: 1, centraleSolaire: 2, caserne: 0, atelier: 0, laboratoire: 0, siloBlinde: 0, sondeur: 0, phalange: 0, yardLunaire: 0 },
-    fortifications: { tourelles: 0, casernes: 0 },
-    stock: { metal: 1_500, cristal: 800, carburant: 300, exotique: 0 },
-    queue: [], createdAtTick: 0,
-  };
-}
+const starter = (): Planet => createStarterPlanet("p", "1-1", 4, "bot", 0);
 
 const WEIGHTS: Partial<Record<BuildingKey, number>> = { mineMetal: 3, mineCristal: 2, synthCarburant: 1 };
 
-function decide(p: Planet, cfg: Balance): BuildingKey {
+/** Planete telle qu'elle sera quand toute la file sera terminee. */
+function projected(p: Planet): Planet {
+  const b = { ...p.buildings };
+  for (const q of p.queue) b[q.building] = Math.max(b[q.building], q.toLevel);
+  return { ...p, buildings: b };
+}
+
+function decide(p0: Planet, cfg: Balance): BuildingKey {
+  const p = projected(p0);
   if (energyRatio(p, cfg) < 0.999) return "centraleSolaire";
   const cap = storageCap(p.buildings.entrepot, cfg);
   const ph = productionPerHour(p, cfg);
@@ -38,69 +41,86 @@ function decide(p: Planet, cfg: Balance): BuildingKey {
   return best;
 }
 
-interface Snapshot { day: number; b: Planet["buildings"]; metalH: number; cristalH: number; fuelH: number; fillH: number; stock: Planet["stock"] }
+/** Temps d'amortissement (h) du prochain niveau de mine de metal : cout metal+cristal / gain metal+cristal. */
+function paybackHours(p: Planet, cfg: Balance): number {
+  const def = BUILDINGS.find((b) => b.key === "mineMetal")!;
+  const lvl = p.buildings.mineMetal;
+  const c = buildingCost(def, lvl, cfg);
+  const a = productionPerHour(p, cfg);
+  const up = productionPerHour({ ...p, buildings: { ...p.buildings, mineMetal: lvl + 1, centraleSolaire: 999 } }, cfg);
+  const gain = up.metal - a.metal;
+  return gain <= 0 ? Infinity : (c.metal + c.cristal) / gain;
+}
+
+interface Snapshot { day: number; b: Planet["buildings"]; metalH: number; cristalH: number; fuelH: number; payback: number }
 
 function playSeason(cfg: Balance) {
   const p = starter();
   let t = 0;
+  let queueEmpty = 0; // secondes passees avec la file totalement vide
   let lastDone = 0;
-  let idle = 0;
-  let fleetMetal = 0; // metal depense en flotte (surplus apres la reserve de construction)
+  let prevT = 0;
+  let buildSpend = 0;
+  let fleetSpend = 0;
+  let fleetMetal = 0;
   const snaps: Snapshot[] = [];
-  const snap = (day: number) => {
-    const ph = productionPerHour(p, cfg);
-    snaps.push({ day, b: { ...p.buildings }, metalH: ph.metal, cristalH: ph.cristal, fuelH: ph.carburant, fillH: storageCap(p.buildings.entrepot, cfg) / Math.max(1, ph.metal), stock: { ...p.stock } });
-  };
   for (let day = 0; day < SEASON_DAYS; day++) {
     for (const h of CONNECT_HOURS) {
       const target = day * DAY + h * 3600;
       catchUp(p, t, target, cfg);
       t = target;
-      if (p.queue.length === 0) {
+      if (p.queue.length === 0) queueEmpty += Math.max(0, t - Math.max(lastDone, prevT));
+      while (p.queue.length < cfg.queueLimit) {
         const choice = decide(p, cfg);
-        if (checkBuild(p, choice).ok) {
-          idle += Math.max(0, t - lastDone);
-          orderBuild(p, choice, t);
-          lastDone = p.queue[0].doneAtTick;
-        }
+        const r = orderBuild(p, choice, t, cfg);
+        if (!r.ok) break;
+        buildSpend += r.cost.metal + r.cost.cristal;
+        lastDone = p.queue[p.queue.length - 1].doneAtTick;
       }
-      // reserve = prochain batiment prioritaire (x2) ; le reste part en flotte
+      // reserve = 2 x le prochain batiment voulu ; le surplus part en flotte
       const next = decide(p, cfg);
-      const nextCost = checkBuild({ ...p, queue: [], stock: { metal: 1e12, cristal: 1e12, carburant: 0, exotique: 0 } }, next);
-      const reserve = nextCost.ok ? 2 * nextCost.cost.metal : 0;
-      const spend = Math.max(0, p.stock.metal - reserve);
-      fleetMetal += spend;
-      p.stock.metal -= spend;
+      const def = BUILDINGS.find((b) => b.key === next)!;
+      const nc = buildingCost(def, projectedLevel(p, next), cfg);
+      const sm = Math.max(0, p.stock.metal - 2 * nc.metal);
+      const sc = Math.max(0, p.stock.cristal - 2 * nc.cristal);
+      p.stock.metal -= sm; p.stock.cristal -= sc;
+      fleetSpend += sm + sc; fleetMetal += sm;
+      prevT = t;
     }
     catchUp(p, t, (day + 1) * DAY, cfg);
     t = (day + 1) * DAY;
-    snap(day + 1);
+    const ph = productionPerHour(p, cfg);
+    snaps.push({ day: day + 1, b: { ...p.buildings }, metalH: ph.metal, cristalH: ph.cristal, fuelH: ph.carburant, payback: paybackHours(p, cfg) });
   }
-  return { snaps, idleShare: idle / (SEASON_DAYS * DAY), fleetMetal };
+  return { snaps, queueEmptyShare: queueEmpty / (SEASON_DAYS * DAY), buildShare: buildSpend / (buildSpend + fleetSpend), fleetMetal };
 }
 
-const growths = (process.env.GROWTHS ?? "1.10,1.15,1.20,1.25").split(",").map(Number);
 const f = (n: number) => Math.round(n).toLocaleString("fr-FR");
+const lv = (s: Snapshot) => `${s.b.mineMetal}/${s.b.mineCristal}/${s.b.synthCarburant}`;
 
-console.log("=== Economie : un joueur 30 min/jour, 1 planete (slot 4), 14 jours ===\n");
-console.log("g     | niv mines M/C/F j3 | j7        | j14       | metal/h j7 | j14      | plein entrepot j14 | flotte saison (cuirasses) | file vide");
-for (const g of growths) {
-  const cfg: Balance = { ...BALANCE, productionGrowth: g };
-  const { snaps, idleShare, fleetMetal } = playSeason(cfg);
-  const lv = (s: Snapshot) => `${s.b.mineMetal}/${s.b.mineCristal}/${s.b.synthCarburant}`;
-  const s3 = snaps[2], s7 = snaps[6], s14 = snaps[13];
-  console.log(
-    `${g.toFixed(2)}  | ${lv(s3).padEnd(18)} | ${lv(s7).padEnd(9)} | ${lv(s14).padEnd(9)} | ${f(s7.metalH).padStart(10)} | ${f(s14.metalH).padStart(8)} | ${s14.fillH.toFixed(1).padStart(14)} h    | ${(fleetMetal / SHIPS.cuirasse.cout.metal).toFixed(0).padStart(14)}            | ${(idleShare * 100).toFixed(0)} %`,
-  );
+function compare(title: string, label: string, values: number[], make: (v: number) => Balance) {
+  console.log(`=== ${title} ===`);
+  console.log(`${label.padEnd(6)}| mines M/C/F j7 | j14      | metal/h j14 | amortissement mine M j7 / j14 | part batiments | flotte (cuirasses metal) | file vide`);
+  for (const v of values) {
+    const { snaps, queueEmptyShare, buildShare, fleetMetal } = playSeason(make(v));
+    const s7 = snaps[6], s14 = snaps[13];
+    console.log(
+      `${String(v).padEnd(6)}| ${lv(s7).padEnd(14)} | ${lv(s14).padEnd(8)} | ${f(s14.metalH).padStart(11)} | ${(s7.payback.toFixed(1) + " h / " + s14.payback.toFixed(1) + " h").padEnd(29)} | ${((buildShare * 100).toFixed(0) + " %").padStart(14)} | ${f(fleetMetal / SHIPS.cuirasse.cout.metal).padStart(24)} | ${(queueEmptyShare * 100).toFixed(0)} %`,
+    );
+  }
+  console.log();
 }
 
-const gSel = BALANCE.productionGrowth;
-console.log(`\n=== Detail jour par jour, g = ${gSel} (valeur retenue) ===`);
-console.log("jour | M C F entr sol  | metal/h  cristal/h carb/h | stock metal");
+const growths = (process.env.GROWTHS ?? "1.10,1.15,1.20").split(",").map(Number);
+const scales = (process.env.COST_SCALES ?? "1,5,10,20,40").split(",").map(Number);
+console.log("Joueur 30 min/jour, 4 connexions, 1 planete slot 4, 14 jours\n");
+compare(`Coefficient de production g (couts de batiments x${BALANCE.buildingCostScale})`, "g", growths, (g) => ({ ...BALANCE, productionGrowth: g }));
+compare("Echelle de couts de batiments (g = valeur retenue)", "x", scales, (k) => ({ ...BALANCE, buildingCostScale: k }));
+
+console.log(`=== Detail jour par jour (valeurs de balance.ts : g = ${BALANCE.productionGrowth}, couts x${BALANCE.buildingCostScale}) ===`);
+console.log("jour | M C F entr sol | metal/h  cristal/h carb/h | amortissement mine M");
 for (const s of playSeason(BALANCE).snaps) {
-  console.log(
-    `${String(s.day).padStart(4)} | ${s.b.mineMetal} ${s.b.mineCristal} ${s.b.synthCarburant}   ${s.b.entrepot}    ${s.b.centraleSolaire}  | ${f(s.metalH).padStart(8)} ${f(s.cristalH).padStart(9)} ${f(s.fuelH).padStart(7)} | ${f(s.stock.metal).padStart(10)}`,
-  );
+  console.log(`${String(s.day).padStart(4)} | ${s.b.mineMetal} ${s.b.mineCristal} ${s.b.synthCarburant}  ${s.b.entrepot}    ${s.b.centraleSolaire} | ${f(s.metalH).padStart(8)} ${f(s.cristalH).padStart(9)} ${f(s.fuelH).padStart(7)} | ${s.payback.toFixed(1)} h`);
 }
 
 console.log("\n=== Trajets (heures) et carburant ===");

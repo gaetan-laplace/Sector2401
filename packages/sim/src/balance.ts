@@ -15,6 +15,10 @@ export interface Balance {
     supplyPerLevel: number;
     growth: number;
   };
+  /** Multiplicateur applique a tous les couts de base des batiments (annexe 10.2). 1 = valeurs brutes de la spec. */
+  buildingCostScale: number;
+  /** Nombre maximum de chantiers en file par planete (le premier tourne, les suivants s'enchainent). */
+  queueLimit: number;
   storage: {
     /** Plafond par niveau d'entrepot (spec 10.3). */
     perLevel: number;
@@ -27,6 +31,8 @@ export const BALANCE: Balance = {
   productionGrowth: 1.15,
   baseOutput: { metal: 1_100, cristal: 520, carburant: 260, exotique: 2 },
   energy: { usePerLevel: 20, supplyPerLevel: 40, growth: 1.1 },
+  buildingCostScale: 10,
+  queueLimit: 3,
   storage: { perLevel: 250_000, floor: 50_000 },
 };
 

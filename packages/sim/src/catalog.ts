@@ -1,6 +1,6 @@
 /** E1 - Catalogues : batiments, vaisseaux. Les constantes de croissance sont dans balance.ts. */
 
-import { COST_GROWTH, DURATION_GROWTH } from "./balance";
+import { BALANCE, Balance, COST_GROWTH, DURATION_GROWTH } from "./balance";
 
 export type ShipKey =
   | "sonde" | "transport_leger" | "transport_lourd" | "intercepteur"
@@ -60,8 +60,8 @@ export const BUILDINGS: BuildingDef[] = [
 
 /** Cout pour passer de `fromLevel` a `fromLevel + 1` : base x 1,45^fromLevel (spec D3).
  *  Niveau 0 -> 1 coute exactement le cout de base de la spec (annexe 10.2). */
-export function buildingCost(def: BuildingDef, fromLevel: number): { metal: number; cristal: number } {
-  const f = Math.pow(COST_GROWTH, fromLevel);
+export function buildingCost(def: BuildingDef, fromLevel: number, cfg: Balance = BALANCE): { metal: number; cristal: number } {
+  const f = Math.pow(COST_GROWTH, fromLevel) * cfg.buildingCostScale;
   return { metal: Math.round(def.coutBase.metal * f), cristal: Math.round(def.coutBase.cristal * f) };
 }
 
